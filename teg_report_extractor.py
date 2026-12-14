@@ -7,7 +7,9 @@ Two supported storage models:
      with each Request Item through sc_item_option_mtom.
 
 The get_hecvat(ticket_number) helper checks a ticket for a HECVAT Excel
-attachment and downloads it as <ticket_number>_HECVAT.xlsx.
+attachment and downloads it as <ticket_number>_HECVAT.xlsx. The
+hecvat_metadata(hecvat_file) helper extracts Critical Importance rows from the
+"(backend scoring)" worksheet into HECVAT_Metadata.csv.
 
 Configure the section below before running. Credentials are read from
 environment variables; do not hard-code passwords in this file.
@@ -22,9 +24,10 @@ import sys
 import time
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Union
 
 import requests
+from openpyxl import load_workbook
 from requests.auth import HTTPBasicAuth
 
 
@@ -342,6 +345,112 @@ def get_hecvat(
 
     print(f"Downloaded HECVAT for {ticket_number}: {output_path.resolve()}")
     return True
+
+
+def hecvat_metadata(
+    hecvat_file: Union[str, Path],
+    output_csv: Optional[Union[str, Path]] = None,
+) -> Path:
+    """Extract Critical Importance HECVAT scoring metadata to a CSV file.
+
+    Reads the ``(backend scoring)`` worksheet in ``hecvat_file``, keeps only
+    rows where ``Default Importance`` equals ``Critical Importance``
+    (case-insensitive, ignoring surrounding whitespace), and writes the
+    ``Question``, ``Score Location``, and ``Potential Score`` columns plus a
+    fourth ``HECVAT ID`` column containing sequential identifiers (HV1, HV2, ...).
+
+    By default, ``HECVAT_Metadata.csv`` is created in the same directory as
+    the source workbook. Pass ``output_csv`` to choose another output path.
+    The CSV is created with its headers even when no rows meet the filter.
+
+    Returns the path to the generated CSV file.
+    """
+    input_path = Path(hecvat_file).expanduser()
+    if not input_path.is_file():
+        raise FileNotFoundError(f"HECVAT Excel file not found: {input_path}")
+
+    output_path = (
+        Path(output_csv).expanduser()
+        if output_csv is not None
+        else input_path.parent / "HECVAT_Metadata.csv"
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    required_headers = (
+        "Default Importance",
+        "Question",
+        "Score Location",
+        "Potential Score",
+    )
+    normalized_headers = {
+        header.casefold(): header for header in required_headers
+    }
+
+    workbook = load_workbook(input_path, read_only=True, data_only=True)
+    try:
+        worksheet_name = "(backend scoring)"
+        if worksheet_name not in workbook.sheetnames:
+            raise ValueError(
+                f"Worksheet '{worksheet_name}' was not found in {input_path.name}. "
+                f"Available worksheets: {', '.join(workbook.sheetnames)}"
+            )
+
+        worksheet = workbook[worksheet_name]
+
+        # Locate the header row rather than assuming it is always the first row.
+        header_row_number: Optional[int] = None
+        column_indexes: Dict[str, int] = {}
+        for row_number, row in enumerate(worksheet.iter_rows(values_only=True), start=1):
+            row_headers = {
+                str(value).strip().casefold(): index
+                for index, value in enumerate(row)
+                if value is not None and str(value).strip()
+            }
+            if all(name in row_headers for name in normalized_headers):
+                header_row_number = row_number
+                column_indexes = {
+                    canonical: row_headers[canonical.casefold()]
+                    for canonical in required_headers
+                }
+                break
+
+        if header_row_number is None:
+            raise ValueError(
+                f"Could not find all required columns in worksheet '{worksheet_name}'. "
+                f"Expected: {', '.join(required_headers)}"
+            )
+
+        output_rows: List[Dict[str, Any]] = []
+        for row in worksheet.iter_rows(
+            min_row=header_row_number + 1, values_only=True
+        ):
+            importance_value = row[column_indexes["Default Importance"]] if column_indexes["Default Importance"] < len(row) else None
+            if str(importance_value or "").strip().casefold() != "critical importance":
+                continue
+
+            # IDs are assigned only to rows that pass the Critical Importance
+            # filter, so the sequence is continuous (HV1, HV2, HV3, ...).
+            metadata_id = f"HV{len(output_rows) + 1}"
+            output_rows.append({
+                "Question": row[column_indexes["Question"]] if column_indexes["Question"] < len(row) else "",
+                "Score Location": row[column_indexes["Score Location"]] if column_indexes["Score Location"] < len(row) else "",
+                "Potential Score": row[column_indexes["Potential Score"]] if column_indexes["Potential Score"] < len(row) else "",
+                "HECVAT ID": metadata_id,
+            })
+    finally:
+        workbook.close()
+
+    fieldnames = ["Question", "Score Location", "Potential Score", "HECVAT ID"]
+    with output_path.open("w", newline="", encoding="utf-8-sig") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(output_rows)
+
+    print(
+        f"Created HECVAT metadata CSV: {output_path.resolve()} "
+        f"({len(output_rows)} Critical Importance rows)"
+    )
+    return output_path
 
 
 def field_value(value: Any) -> str:
